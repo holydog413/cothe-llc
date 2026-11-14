@@ -4,18 +4,22 @@
 <meta name="theme-color" content="#111"><link rel="manifest" href="manifest.webmanifest">
 <title>COTHE GPR Live</title>
 <style>
- body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
- header{display:flex;gap:6px;padding:6px;flex-wrap:wrap;align-items:center}
- button{background:#333;color:#eee;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:15px}
+ body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+ header{display:flex;gap:6px;padding:6px;flex-wrap:wrap;align-items:center;position:relative;z-index:20;flex-shrink:0}
+ button{background:#333;color:#eee;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:15px;position:relative;z-index:21}
  button.big{background:#0a6;font-weight:bold} button.mk{background:#06c;font-weight:bold;flex:1;font-size:18px}
- #wrap{position:relative;flex:1;min-height:0} canvas{width:100%;height:100%;display:block;touch-action:none}
+ #wrap{position:relative;flex:1;min-height:0;z-index:0} canvas{width:100%;height:100%;display:block;touch-action:none}
  #ro{display:grid;grid-template-columns:repeat(3,1fr);gap:2px 8px;padding:6px;font:13px ui-monospace,monospace}
- #ro b{color:#fc6} #alert{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:#c00;color:#fff;padding:6px 14px;border-radius:8px;font-weight:bold;display:none}
- #msg{font-size:12px;color:#f96;padding:0 6px} #elev{height:70px;width:100%}
+ #ro b{color:#fc6} #alert{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:#c00;color:#fff;padding:6px 14px;border-radius:8px;font-weight:bold;display:none;z-index:5}
+ #msg{font-size:14px;color:#f96;padding:6px 8px;min-height:1.2em} #elev{height:70px;width:100%}
+ #errban{display:none;position:sticky;top:0;z-index:100;background:#c00;color:#fff;padding:12px 14px;font-weight:bold;font-size:16px;white-space:pre-wrap}
+ #ver{margin-left:auto;color:#888;font-size:12px;padding:0 4px}
 </style></head><body>
+<div id="errban"></div>
 <header>
  <button class="big" id="bConn">Connect BLE</button><button id="bDemo">Demo</button><button id="bStart">Start/Stop</button>
  <button id="bBeep">Beep: on</button><button id="bSave">Save CSV</button>
+ <span id="ver">v2</span>
 </header>
 <div id="msg"></div>
 <div id="wrap"><canvas id="cv"></canvas><div id="alert">PIPE?</div></div>
@@ -29,6 +33,21 @@
 <header><button class="mk" id="bMark">● DROP MARKER</button></header>
 <script>
 "use strict";
+function showBanner(t) {
+  try {
+    const el = document.getElementById("errban");
+    if (el) { el.textContent = t; el.style.display = "block"; }
+    const m = document.getElementById("msg");
+    if (m) m.textContent = t;
+  } catch (e) {}
+}
+window.onerror = function (message, source, line, col, err) {
+  showBanner("Error: " + (err && err.message ? err.message : message) + (line ? " (" + line + ":" + (col || 0) + ")" : ""));
+};
+window.addEventListener("unhandledrejection", function (e) {
+  const r = e && e.reason, t = (r && (r.message || r.stack)) || String(r);
+  showBanner("Error: " + t);
+});
 // ---- protocol (docs/STREAM_PROTOCOL.md) ----
 const SVC = "5a1e0001-c07e-4a52-9b1d-0c07e6e0a001", DATA = "5a1e0002-c07e-4a52-9b1d-0c07e6e0a001", CTRL = "5a1e0003-c07e-4a52-9b1d-0c07e6e0a001";
 const EPS = 9, C0 = 3e8, V = C0 / Math.sqrt(EPS), N = 128, NFFT = 1024, F0 = 300e6, F1 = 1300e6, DX = 0.02, MAXD = 2.2;
@@ -131,9 +150,10 @@ let cols = [], dists = [], marks = [], elev = [], grade = [], pitchH = [], scale
 function resize() { for (const c of [cv, ev]) { c.width = c.clientWidth * devicePixelRatio; c.height = c.clientHeight * devicePixelRatio; } }
 addEventListener("resize", resize); resize();
 let actx = null;
-function beep() { if (!beepOn) return; try { actx = actx || new AudioContext(); const o = actx.createOscillator(), g = actx.createGain();
-  o.frequency.value = 1800; g.gain.value = 0.3; o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.15); } catch (e) {}
-  if (navigator.vibrate) navigator.vibrate(150); }
+function beep() { if (!beepOn) return; try { const AC = window.AudioContext || window.webkitAudioContext; actx = actx || (AC ? new AC() : null); if (!actx) return;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.frequency.value = 1800; g.gain.value = 0.3; o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.15); } catch (e) {}
+  try { if (navigator.vibrate) navigator.vibrate(150); } catch (e) {} }
 function onTrace(t, Hsim) {
   last = t; nTr++; rows.push(t);
   pitchH.push(t.pitch); if (pitchH.length > 25) pitchH.shift();
@@ -176,18 +196,47 @@ function draw() {
 }
 requestAnimationFrame(draw);
 // ---- controls ----
-let ctrlChar = null, demoTimer = null;
-$("bConn").onclick = async () => {
-  if (!navigator.bluetooth) { msg("No Web Bluetooth here. Use Chrome/Edge on Android, Windows, macOS, Linux or ChromeOS. On iPhone/iPad (Safari has no Web Bluetooth) open this page in the Bluefy browser."); return; }
+let ctrlChar = null, demoTimer = null, connecting = false;
+function isUserCancel(e) {
+  const t = ((e && e.name) || "") + " " + ((e && e.message) || "");
+  return /cancel/i.test(t);
+}
+function shouldRetryAll(e) {
+  if (isUserCancel(e)) return false;
+  const t = ((e && e.name) || "") + " " + ((e && e.message) || "");
+  return /NotFound|NotPresent|NetworkError|no.*device|not found|no devices/i.test(t) || !e;
+}
+async function connectBle() {
+  const noBt = "No Web Bluetooth in this browser. On iPhone, open this page in the Bluefy app (App Store), not Safari.";
+  if (!navigator.bluetooth || !navigator.bluetooth.requestDevice) { showBanner(noBt); alert(noBt); return; }
   try {
-    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { name: "COTHE-GPR" }], optionalServices: [SVC] });
+    msg("Looking for COTHE-GPR…");
+    let dev;
+    try {
+      dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { name: "COTHE-GPR" }], optionalServices: [SVC] });
+    } catch (e1) {
+      if (isUserCancel(e1)) { msg("Cancelled"); return; }
+      if (!shouldRetryAll(e1)) throw e1;
+      if (!confirm("No COTHE-GPR found in the filtered list (" + ((e1 && e1.message) || e1) + "). Show all Bluetooth devices?")) { msg("Cancelled"); return; }
+      dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SVC] });
+    }
     dev.addEventListener("gattserverdisconnected", () => msg("Disconnected"));
     const srv = await dev.gatt.connect(), s = await srv.getPrimaryService(SVC), ch = await s.getCharacteristic(DATA);
     ctrlChar = await s.getCharacteristic(CTRL);
     ch.addEventListener("characteristicvaluechanged", e => onChunk(new Uint8Array(e.target.value.buffer)));
     await ch.startNotifications(); msg("Connected to " + (dev.name || "device") + ". Press Start/Stop (or the cart button) to begin."); t0 = performance.now(); nTr = 0;
-  } catch (e) { msg("BLE: " + e.message); }
-};
+  } catch (e) {
+    if (isUserCancel(e)) { msg("Cancelled"); return; }
+    const t = "BLE: " + ((e && e.message) || e);
+    showBanner(t); alert(t);
+  }
+}
+async function onConnectTap() {
+  if (connecting) return;
+  connecting = true;
+  try { await connectBle(); } finally { connecting = false; }
+}
+$("bConn").addEventListener("click", onConnectTap);
 $("bStart").onclick = async () => { if (ctrlChar) await ctrlChar.writeValueWithoutResponse(new TextEncoder().encode("s")); else msg("Not connected"); };
 $("bBeep").onclick = () => { beepOn = !beepOn; $("bBeep").textContent = "Beep: " + (beepOn ? "on" : "off"); if (beepOn) beep(); };
 $("bMark").onclick = () => { if (!last) return; marks.push({ kind: "manual", dist: last.dist, lat: last.lat, lon: last.lon, trace: last.trace }); if (navigator.vibrate) navigator.vibrate(60); };
@@ -219,6 +268,10 @@ $("bDemo").onclick = () => {
     i++;
   }, 40);
 };
-if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(() => {});
-if (!navigator.bluetooth) msg("Web Bluetooth not available in this browser. Android/desktop: use Chrome or Edge over https:// or localhost. iPhone/iPad: Safari can't do Web Bluetooth, so install Bluefy (App Store) and open this page in it. 'Demo' works everywhere.");
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(function (reg) { try { reg.update(); } catch (e) {} }).catch(function () {});
+}
+if (!navigator.bluetooth || !navigator.bluetooth.requestDevice) {
+  msg("Web Bluetooth not available in this browser. Android/desktop: use Chrome or Edge over https:// or localhost. iPhone: open this page in Bluefy (App Store), not Safari. Demo works everywhere.");
+}
 </script></body></html>
