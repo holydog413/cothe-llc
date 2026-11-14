@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><meta name="robots" content="noindex">
+<meta name="theme-color" content="#111"><link rel="manifest" href="manifest.webmanifest">
+<title>COTHE GPR Live</title>
+<style>
+ body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
+ header{display:flex;gap:6px;padding:6px;flex-wrap:wrap;align-items:center}
+ button{background:#333;color:#eee;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:15px}
+ button.big{background:#0a6;font-weight:bold} button.mk{background:#06c;font-weight:bold;flex:1;font-size:18px}
+ #wrap{position:relative;flex:1;min-height:0} canvas{width:100%;height:100%;display:block;touch-action:none}
+ #ro{display:grid;grid-template-columns:repeat(3,1fr);gap:2px 8px;padding:6px;font:13px ui-monospace,monospace}
+ #ro b{color:#fc6} #alert{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:#c00;color:#fff;padding:6px 14px;border-radius:8px;font-weight:bold;display:none}
+ #msg{font-size:12px;color:#f96;padding:0 6px} #elev{height:70px;width:100%}
+</style></head><body>
+<header>
+ <button class="big" id="bConn">Connect BLE</button><button id="bDemo">Demo</button><button id="bStart">Start/Stop</button>
+ <button id="bBeep">Beep: on</button><button id="bSave">Save CSV</button>
+</header>
+<div id="msg"></div>
+<div id="wrap"><canvas id="cv"></canvas><div id="alert">PIPE?</div></div>
+<canvas id="elev"></canvas>
+<div id="ro">
+ <div>dist <b id="rDist">–</b></div><div>depth <b id="rDepth">–</b></div><div>last hit <b id="rHit">–</b></div>
+ <div>lat <b id="rLat">–</b></div><div>lon <b id="rLon">–</b></div><div>fix <b id="rFix">–</b></div>
+ <div>grade <b id="rGrade">–</b></div><div>laser <b id="rLaser">–</b></div><div>tr/s <b id="rRate">–</b></div>
+ <div>batt <b id="rBat">BAT --</b></div>
+</div>
+<header><button class="mk" id="bMark">● DROP MARKER</button></header>
+<script>
+"use strict";
+// ---- protocol (docs/STREAM_PROTOCOL.md) ----
+const SVC = "5a1e0001-c07e-4a52-9b1d-0c07e6e0a001", DATA = "5a1e0002-c07e-4a52-9b1d-0c07e6e0a001", CTRL = "5a1e0003-c07e-4a52-9b1d-0c07e6e0a001";
+const EPS = 9, C0 = 3e8, V = C0 / Math.sqrt(EPS), N = 128, NFFT = 1024, F0 = 300e6, F1 = 1300e6, DX = 0.02, MAXD = 2.2;
+const DT = 1 / (NFFT * (F1 - F0) / (N - 1)), NZ = Math.floor(MAXD * 2 / V / DT), WIN = 300;
+const $ = id => document.getElementById(id), msg = t => $("msg").textContent = t;
+function crc16(u8, n) { let c = 0xFFFF; for (let i = 0; i < n; i++) { c ^= u8[i] << 8; for (let k = 0; k < 8; k++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; } return c; }
+function decode(u8) {
+  const d = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  if (d.getUint8(0) !== 0xA5 || d.getUint8(1) !== 0x5A) return null;
+  const ns = d.getUint8(33), n = 46 + 4 * ns + 2; if (u8.length < n || crc16(u8, n - 2) !== d.getUint16(n - 2, true)) return null;
+  const fl = d.getUint8(3), b = d.getInt16(34, true), las = d.getUint16(40, true);
+  const t = { trace: d.getUint32(4, true), ms: d.getUint32(8, true), dist: d.getInt32(12, true) / 1000, lat: d.getInt32(16, true) * 1e-7,
+    lon: d.getInt32(20, true) * 1e-7, alt: d.getInt32(24, true) / 1000, hacc: d.getUint16(28, true) / 100, vacc: d.getUint16(30, true) / 100,
+    fix: d.getUint8(32), baro: b === -32768 ? NaN : b / 100, pitch: d.getInt16(36, true) / 100, roll: d.getInt16(38, true) / 100,
+    laser: (fl & 2) ? las / 10 : NaN, lmode: (fl & 2) ? "-RL-"[(fl >> 2) & 3] : "-", mode: (fl & 1) ? "L" : "G", mag: [], ph: [] };
+  for (let i = 0; i < ns; i++) { t.mag.push(d.getInt16(46 + 2 * i, true)); t.ph.push(d.getInt16(46 + 2 * ns + 2 * i, true)); }
+  return t;
+}
+let parts = {}, pseq = -1;
+function batPct(v) {
+  const c = [[4.20,100],[4.15,95],[4.11,90],[4.08,85],[4.02,80],[3.98,75],[3.95,70],[3.91,65],[3.87,60],[3.85,55],[3.84,50],[3.82,45],[3.80,40],[3.79,35],[3.77,30],[3.75,25],[3.73,20],[3.71,15],[3.69,10],[3.61,5],[3.45,0]];
+  if (v == null || isNaN(v)) return null;
+  if (v >= c[0][0]) return 100; if (v <= c[c.length-1][0]) return 0;
+  for (let i = 0; i < c.length-1; i++) if (v >= c[i+1][0]) { const v1=c[i][0],p1=c[i][1],v0=c[i+1][0],p0=c[i+1][1]; return Math.round(p0 + (v-v0)/(v1-v0)*(p1-p0)); }
+  return 0;
+}
+function setBat(v, usb) {
+  const el = $("rBat");
+  if (v == null || isNaN(v)) { el.textContent = "BAT --"; el.style.color = "#888"; return; }
+  const pct = batPct(v);
+  el.textContent = `${v.toFixed(2)} V  ${pct}%` + (usb ? "  USB" : "");
+  el.style.color = v > 3.7 ? "#3c3" : v >= 3.5 ? "#cc3" : "#f44";
+}
+function onChunk(u8) {               // [seq<<4|idx, nchunks, payload]  or  "# BAT ..." status
+  const asTxt = (u8.length >= 5) ? new TextDecoder().decode(u8) : "";
+  if (asTxt.startsWith("# BAT") || asTxt.startsWith("#BAT")) {
+    const m = asTxt.match(/BAT\s+([0-9.]+)/i);
+    if (m) setBat(parseFloat(m[1]), /USB|CHG/i.test(asTxt));
+    return;
+  }
+  const seq = u8[0] >> 4, idx = u8[0] & 15, n = u8[1];
+  if (seq !== pseq) { parts = {}; pseq = seq; } parts[idx] = u8.slice(2);
+  if (Object.keys(parts).length === n) {
+    let len = 0; for (let k = 0; k < n; k++) len += parts[k].length;
+    const f = new Uint8Array(len); let o = 0; for (let k = 0; k < n; k++) { f.set(parts[k], o); o += parts[k].length; }
+    parts = {}; const t = decode(f); if (t) onTrace(t);
+  }
+}
+// ---- DSP ----
+function fft(re, im) {  // in-place radix-2 with e^{+j2pi/n} twiddles = unscaled IFFT
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; } }
+  for (let len = 2; len <= n; len <<= 1) { const a = 2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a);
+    for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) { const ur = re[i + k], ui = im[i + k], xr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci, xi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+        re[i + k] = ur + xr; im[i + k] = ui + xi; re[i + k + len / 2] = ur - xr; im[i + k + len / 2] = ui - xi; const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t; } } }
+}
+const HANN = Float64Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1)));
+const GAIN = Float64Array.from({ length: NZ }, (_, i) => { const t = i * DT * 1e9; return Math.pow(10, 0.8 * t / 20) * (1 + t); });
+let i0 = null, bg = null, kTr = 0;
+function process(Hr, Hi) {
+  const re = new Float64Array(NFFT), im = new Float64Array(NFFT);
+  for (let i = 0; i < N; i++) { re[i] = Hr[i] * HANN[i]; im[i] = Hi[i] * HANN[i]; }   // fft() below uses e^{+j}: it is an (unscaled) inverse FFT
+  fft(re, im);
+  if (i0 === null) { let m = 0; for (let i = 0; i < NFFT / 8; i++) if (Math.abs(re[i]) > Math.abs(re[m])) m = i; i0 = m; }
+  const a = new Float64Array(NZ); for (let i = 0; i < NZ; i++) a[i] = (re[i0 + i] || 0) / NFFT;
+  kTr++; const al = Math.max(0.02, 1 / kTr);
+  if (!bg) bg = Float64Array.from(a); else for (let i = 0; i < NZ; i++) bg[i] = (1 - al) * bg[i] + al * a[i];
+  for (let i = 0; i < NZ; i++) a[i] = (a[i] - bg[i]) * GAIN[i];
+  return a;
+}
+function ad8302(mag, ph) { const r = [], i = []; for (let k = 0; k < mag.length; k++) {
+  const g = (mag[k] * 125e-6 - 0.9) / 0.030, p = (180 - ph[k] * 125e-6 / 0.010) * Math.PI / 180, A = Math.pow(10, g / 20);
+  r.push(A * Math.cos(p)); i.push(A * Math.sin(p)); } return [r, i]; }
+// ---- online hyperbola detector (same algorithm as software/gpr_stream.py) ----
+const HW = Math.round(0.4 / DX), K = 6, REF = 0.6, TMIN = Math.floor(2.5e-9 / DT);
+const HIDX = [], HVAL = []; for (let r = -HW; r <= HW; r++) { const a = [], v = []; for (let it = 0; it < NZ; it++) {
+  const tt = Math.sqrt((it * DT) ** 2 + (2 * r * DX / V) ** 2) / DT; a.push(Math.min(NZ - 1, Math.round(tt))); v.push(tt < NZ); } HIDX.push(a); HVAL.push(v); }
+let dbuf = [], dmeta = [], hist = [], rms2 = null, lastHit = -1e9, cand = null;
+function detect(B, t) {
+  if (!rms2) rms2 = B.map(x => x * x); else for (let i = 0; i < NZ; i++) rms2[i] = 0.98 * rms2[i] + 0.02 * B[i] * B[i];
+  dbuf.push(B.map((x, i) => x / Math.sqrt(rms2[i] + 1e-20))); dmeta.push(t);
+  if (dbuf.length > 2 * HW + 1) { dbuf.shift(); dmeta.shift(); } if (dbuf.length < 2 * HW + 1) return null;
+  let best = 0, bit = 0;
+  for (let it = TMIN; it < Math.floor(0.9 * NZ); it++) {
+    let h = 0; for (const sh of [-1, 0, 1]) { let s = 0, n = 0; for (let r = 0; r <= 2 * HW; r++) if (HVAL[r][it]) { s += dbuf[r][Math.min(NZ - 1, Math.max(0, HIDX[r][it] + sh))]; n++; } h = Math.max(h, Math.abs(s) / Math.max(n, 1)); }
+    let f = 0; for (let r = 0; r <= 2 * HW; r++) f += dbuf[r][it]; const sc = h - 0.7 * Math.abs(f / (2 * HW + 1));
+    if (sc > best) { best = sc; bit = it; } }
+  hist.push(best); if (hist.length > 400) hist.shift(); if (hist.length < 30) return null;
+  const srt = [...hist].sort((a, b) => a - b), med = srt[srt.length >> 1], mad = [...hist].map(x => Math.abs(x - med)).sort((a, b) => a - b)[hist.length >> 1] + 1e-12;
+  const m = dmeta[HW];
+  if (best > med + K * mad && m.dist - lastHit > REF) { if (!cand || best > cand.s) cand = { s: best, it: bit, m, med, mad }; return null; }
+  if (cand) { const c = cand; cand = null; lastHit = c.m.dist; return { dist: c.m.dist, depth: c.it * DT * V / 2, score: (c.s - c.med) / c.mad, lat: c.m.lat, lon: c.m.lon, trace: c.m.trace }; }
+  return null;
+}
+// ---- display ----
+const cv = $("cv"), ctx = cv.getContext("2d"), ev = $("elev"), ectx = ev.getContext("2d");
+const off = document.createElement("canvas"); off.width = WIN; off.height = NZ; const octx = off.getContext("2d");
+let cols = [], dists = [], marks = [], elev = [], grade = [], pitchH = [], scale = 1e-9, beepOn = true, nTr = 0, t0 = performance.now(), last = null, rows = [], laser0 = null, nol = 999;
+function resize() { for (const c of [cv, ev]) { c.width = c.clientWidth * devicePixelRatio; c.height = c.clientHeight * devicePixelRatio; } }
+addEventListener("resize", resize); resize();
+let actx = null;
+function beep() { if (!beepOn) return; try { actx = actx || new AudioContext(); const o = actx.createOscillator(), g = actx.createGain();
+  o.frequency.value = 1800; g.gain.value = 0.3; o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.15); } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate(150); }
+function onTrace(t, Hsim) {
+  last = t; nTr++; rows.push(t);
+  pitchH.push(t.pitch); if (pitchH.length > 25) pitchH.shift();
+  const g = 100 * Math.tan(pitchH.reduce((a, b) => a + b, 0) / pitchH.length * Math.PI / 180);
+  let e; nol++;
+  if (!isNaN(t.laser)) { nol = 0; const h = t.laser / 1000 * Math.cos(t.pitch * Math.PI / 180); if (laser0 === null) laser0 = h - (isNaN(t.baro) ? 0 : t.baro); e = laser0 - h; }
+  else e = (nol < 50 && elev.length) ? elev[elev.length - 1] : (isNaN(t.baro) ? 0 : t.baro);
+  if (t.mode !== "G") return;
+  const [Hr, Hi] = Hsim || ad8302(t.mag, t.ph); const B = process(Hr, Hi);
+  cols.push(B); dists.push(t.dist); elev.push(e); grade.push(g);
+  if (cols.length > WIN) { cols.shift(); dists.shift(); elev.shift(); grade.shift(); }
+  let mx = 0; for (let i = TMIN; i < NZ * 0.6; i++) mx = Math.max(mx, Math.abs(B[i])); scale = Math.max(scale * 0.995, mx * 0.6);
+  let pk = TMIN; for (let i = TMIN; i < NZ * 0.9; i++) if (Math.abs(B[i]) > Math.abs(B[pk])) pk = i; $("rDepth").textContent = (pk * DT * V / 2).toFixed(2) + " m";
+  const hit = detect(B, t);
+  if (hit) { marks.push({ kind: "auto", ...hit }); beep(); $("rHit").textContent = `${hit.depth.toFixed(2)} m @ ${hit.dist.toFixed(1)}`;
+    const a = $("alert"); a.textContent = `PIPE? ${hit.depth.toFixed(2)} m deep`; a.style.display = "block"; setTimeout(() => a.style.display = "none", 1500); }
+}
+function draw() {
+  requestAnimationFrame(draw); if (!cols.length) return;
+  const img = octx.createImageData(WIN, NZ), o0 = WIN - cols.length;
+  for (let x = 0; x < cols.length; x++) { const c = cols[x]; for (let y = 0; y < NZ; y++) {
+    const v = Math.max(0, Math.min(255, 128 + 127 * c[y] / scale)), p = 4 * (y * WIN + x + o0); img.data[p] = img.data[p + 1] = img.data[p + 2] = v; img.data[p + 3] = 255; } }
+  octx.putImageData(img, 0, 0);
+  const W = cv.width, H = cv.height, fs = 12 * devicePixelRatio; ctx.imageSmoothingEnabled = true; ctx.drawImage(off, 0, 0, W, H);
+  ctx.font = `${fs}px sans-serif`; ctx.fillStyle = "#fc6";
+  for (let d = 0.5; d < MAXD; d += 0.5) { const y = d / MAXD * H; ctx.fillRect(0, y, 8, 1); ctx.fillText(d.toFixed(1) + " m", 10, y + 4); }
+  const d1 = dists[dists.length - 1], d0 = d1 - (WIN - 1) * DX, X = d => (d - d0) / (d1 - d0) * W;
+  for (const m of marks) { if (m.dist < d0) continue; const x = X(m.dist);
+    if (m.kind === "auto") { const y = m.depth / MAXD * H; ctx.strokeStyle = "#f33"; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, 14 * devicePixelRatio, 0, 7); ctx.stroke(); ctx.fillStyle = "#f33"; ctx.fillText(m.depth.toFixed(2) + " m", x - 20, y - 18 * devicePixelRatio); }
+    else { ctx.strokeStyle = "#0cf"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]); ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = "#0cf"; ctx.fillText("M", x + 3, fs); } }
+  // elevation / grade strip
+  const EW = ev.width, EH = ev.height; ectx.fillStyle = "#1b1b1b"; ectx.fillRect(0, 0, EW, EH);
+  for (const [arr, col] of [[elev, "#eee"], [grade, "#4c4"]]) { const lo = Math.min(...arr), hi = Math.max(...arr), r = Math.max(hi - lo, col === "#eee" ? 0.1 : 2);
+    ectx.strokeStyle = col; ectx.beginPath(); arr.forEach((v, i) => { const x = (i + o0) / WIN * EW, y = EH - 4 - (v - lo) / r * (EH - 8); i ? ectx.lineTo(x, y) : ectx.moveTo(x, y); }); ectx.stroke(); }
+  ectx.fillStyle = "#aaa"; ectx.font = `${11 * devicePixelRatio}px sans-serif`; ectx.fillText("rel. elevation (white) / grade % (green)", 4, 12 * devicePixelRatio);
+  const t = last; $("rDist").textContent = t.dist.toFixed(2) + " m"; $("rLat").textContent = t.lat.toFixed(6); $("rLon").textContent = t.lon.toFixed(6);
+  $("rFix").textContent = (["none", "DR", "2D", "3D", "GNSS+DR"][t.fix & 15] || "?") + ((t.fix >> 4) ? " RTK" : "") + ` ±${t.hacc.toFixed(1)}m`;
+  $("rGrade").textContent = grade[grade.length - 1].toFixed(1) + " %"; $("rLaser").textContent = isNaN(t.laser) ? "—" : t.laser.toFixed(1) + " mm";
+  $("rRate").textContent = (nTr / ((performance.now() - t0) / 1000)).toFixed(1);
+}
+requestAnimationFrame(draw);
+// ---- controls ----
+let ctrlChar = null, demoTimer = null;
+$("bConn").onclick = async () => {
+  if (!navigator.bluetooth) { msg("No Web Bluetooth here. Use Chrome/Edge on Android, Windows, macOS, Linux or ChromeOS. On iPhone/iPad (Safari has no Web Bluetooth) open this page in the Bluefy browser."); return; }
+  try {
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { name: "COTHE-GPR" }], optionalServices: [SVC] });
+    dev.addEventListener("gattserverdisconnected", () => msg("Disconnected"));
+    const srv = await dev.gatt.connect(), s = await srv.getPrimaryService(SVC), ch = await s.getCharacteristic(DATA);
+    ctrlChar = await s.getCharacteristic(CTRL);
+    ch.addEventListener("characteristicvaluechanged", e => onChunk(new Uint8Array(e.target.value.buffer)));
+    await ch.startNotifications(); msg("Connected to " + (dev.name || "device") + ". Press Start/Stop (or the cart button) to begin."); t0 = performance.now(); nTr = 0;
+  } catch (e) { msg("BLE: " + e.message); }
+};
+$("bStart").onclick = async () => { if (ctrlChar) await ctrlChar.writeValueWithoutResponse(new TextEncoder().encode("s")); else msg("Not connected"); };
+$("bBeep").onclick = () => { beepOn = !beepOn; $("bBeep").textContent = "Beep: " + (beepOn ? "on" : "off"); if (beepOn) beep(); };
+$("bMark").onclick = () => { if (!last) return; marks.push({ kind: "manual", dist: last.dist, lat: last.lat, lon: last.lon, trace: last.trace }); if (navigator.vibrate) navigator.vibrate(60); };
+document.addEventListener("keydown", e => { if (e.key === "m") $("bMark").click(); });
+$("bSave").onclick = () => {
+  const hdr = "trace,ms,dist_m,lat,lon,alt_msl_m,hacc_m,vacc_m,fix,baro_rel_m,pitch_deg,roll_deg,mode,laser_mm,laser_mode," + [...Array(N).keys()].map(i => "m" + i).join(",") + "," + [...Array(N).keys()].map(i => "p" + i).join(",");
+  const body = rows.map(t => [t.trace, t.ms, t.dist.toFixed(3), t.lat.toFixed(8), t.lon.toFixed(8), t.alt.toFixed(3), t.hacc, t.vacc, t.fix, t.baro, t.pitch, t.roll, t.mode, isNaN(t.laser) ? "" : t.laser, t.lmode, ...t.mag, ...t.ph].join(",")).join("\n");
+  const mk = "kind,trace,dist_m,depth_m,lat,lon\n" + marks.map(m => [m.kind, m.trace, m.dist.toFixed(3), m.depth ? m.depth.toFixed(2) : "", m.lat.toFixed(8), m.lon.toFixed(8)].join(",")).join("\n");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  for (const [name, txt] of [[`gpr_${stamp}.csv`, hdr + "\n" + body], [`gpr_${stamp}_markers.csv`, mk]]) {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([txt], { type: "text/csv" })); a.download = name; a.click(); }
+};
+// ---- demo / simulator (SIMULATED data, no hardware) ----
+$("bDemo").onclick = () => {
+  if (demoTimer) { clearInterval(demoTimer); demoTimer = null; msg(""); return; }
+  msg("DEMO: simulated data"); let i = 0, nextP = 1.2; const pipes = [], F = Float64Array.from({ length: N }, (_, k) => F0 + (F1 - F0) * k / (N - 1));
+  const rnd = () => { let u = 0, v = 0; while (!u) u = Math.random(); v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  demoTimer = setInterval(() => {
+    const x = i * DX; while (nextP < x + 3) { pipes.push([nextP, 0.4 + Math.random() * 1.2, 0.6 + Math.random() * 0.4]); nextP += 1.5 + Math.random() * 2; }
+    const Hr = new Float64Array(N), Hi = new Float64Array(N);
+    const add = (A, tau) => { for (let k = 0; k < N; k++) { const ph = -2 * Math.PI * F[k] * tau; const a = typeof A === "function" ? A(F[k]) : A; Hr[k] += a * Math.cos(ph); Hi[k] += a * Math.sin(ph); } };
+    add(2.0, 1e-9); add(0.8, 1e-9 + 0.1 / C0);
+    for (const [px, pz, r] of pipes) { if (Math.abs(px - x) > 2.5) continue; const R = Math.hypot(x - px, pz); add(f => r * Math.exp(-(f / 1e9) * 8 * R) / (R + 0.2), 2 * R / V + 1e-9); }
+    for (let k = 0; k < N; k++) { Hr[k] += 0.005 * rnd(); Hi[k] += 0.005 * rnd(); }
+    const el = 0.04 * x + 0.08 * Math.sin(x / 1.2), sl = 0.04 + 0.08 / 1.2 * Math.cos(x / 1.2);
+    onTrace({ trace: i, ms: i * 40, dist: x, lat: 39.9612 + x * 0.866 / 111320, lon: -82.9988 + x * 0.5 / 85300, alt: 250 + el, hacc: 2, vacc: 3.5, fix: 3,
+      baro: el + 0.1 * rnd(), pitch: Math.atan(sl) * 180 / Math.PI + 0.3 * rnd(), roll: 0, laser: Math.random() < 0.9 ? (2.5 - el) * 1000 : NaN, lmode: "R", mode: "G", mag: [], ph: [] }, [Hr, Hi]);
+    setBat(Math.max(3.30, 4.05 - i * 0.00025), false);
+    i++;
+  }, 40);
+};
+if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(() => {});
+if (!navigator.bluetooth) msg("Web Bluetooth not available in this browser. Android/desktop: use Chrome or Edge over https:// or localhost. iPhone/iPad: Safari can't do Web Bluetooth, so install Bluefy (App Store) and open this page in it. 'Demo' works everywhere.");
+</script></body></html>
